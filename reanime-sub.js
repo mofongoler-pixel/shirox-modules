@@ -6661,7 +6661,7 @@
 var REANIME_AUDIO = "sub";
 var REANIME_BASE = "https://reanime.cz";
 var reanimeCache = {};
-function reanimeLog(message) { console.warn("[ReAnime 0.1.3 " + REANIME_AUDIO + "] " + message); }
+function reanimeLog(message) { console.warn("[ReAnime 0.1.4 " + REANIME_AUDIO + "] " + message); }
 // Shirox's native atob/btoa bridge is UTF-8 oriented, not binary-safe.
 function reanimeDecode64(input) {
     var alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",text=String(input).replace(/\s/g,""),out="",acc=0,bits=0;
@@ -6676,9 +6676,19 @@ function reanimeEncode64(input) {
 }
 function reanimeError(message) { return new Error("Re:ANIME: " + message); }
 async function reanimeFetch(url, text) {
-    var response = await fetchv2(url, { headers: { Accept: text ? "*/*" : "application/json" } });
+    var response;
+    for (var attempt = 0; attempt < 2; attempt++) {
+        try { response = await fetchv2(url, { headers: { Accept: text ? "*/*" : "application/json", Referer: REANIME_BASE + "/" } }); }
+        catch (error) { if (attempt === 0) continue; throw reanimeError("Network request failed. Try again shortly."); }
+        if (attempt === 0 && [502, 503, 504].indexOf(Number(response.status)) >= 0) continue;
+        break;
+    }
     if (response.status && (response.status < 200 || response.status >= 300)) throw reanimeError("HTTP " + response.status);
-    return text ? await response.text() : await response.json();
+    var raw = String(await response.text());
+    if (text) return raw;
+    // Shirox's json() returns undefined for a page, which would surface as a misleading format error.
+    try { return JSON.parse(raw); }
+    catch (_) { throw reanimeError("Expected data but received a page. Check the site in Shirox's browser, then try again."); }
 }
 function reanimeLink(url) {
     var m = String(url).match(/^https:\/\/reanime\.(?:to|cz)\/(?:anime|watch)\/([A-Za-z0-9_-]+)(?:[?#]|$)/);
@@ -6701,29 +6711,47 @@ async function searchResults(keyword) {
     if (!String(keyword).trim()) return "[]";
     var result = await reanimeFetch(REANIME_BASE + "/api/v1/search?q=" + encodeURIComponent(String(keyword).trim()) + "&limit=30");
     if (!result || !Array.isArray(result.results)) throw reanimeError("Catalogue format changed.");
-    return JSON.stringify(result.results.filter(function(item) { return item.anime_id && item.title; }).map(function(item) {
+    return JSON.stringify(result.results.filter(function(item) { return item && item.anime_id && item.title; }).map(function(item) {
         var image = item.cover_image || {}, title = item.title;
-        return { title: title.english || title.romaji || title.native || item.anime_id, image: image.extra_large || image.large || image.medium || "", href: REANIME_BASE + "/anime/" + item.anime_id };
+        return { title: typeof title === "string" ? title : title.english || title.romaji || title.native || item.anime_id, image: image.extra_large || image.large || image.medium || "", href: REANIME_BASE + "/anime/" + item.anime_id };
     }));
 }
 async function extractDetails(url) {
-    var item = await reanimeDetail(reanimeLink(url).slug), title = item.title;
+    var item = await reanimeDetail(reanimeLink(url).slug), title = typeof item.title === "string" ? { english: item.title } : item.title;
     var aliases = [title.english, title.romaji, title.native].filter(function(s,i,a){return s && a.indexOf(s)===i;});
     return JSON.stringify([{ description: reanimePlain(item.description) || "N/A", aliases: aliases.join(" / ") || "N/A", airdate: String(item.season_year || "N/A") }]);
 }
 async function extractEpisodes(url) {
     var slug = reanimeLink(url).slug;
-    var results = await Promise.all([reanimeFetch(REANIME_BASE + "/api/v1/anime/" + slug + "/episodes?limit=2000"), reanimeDetail(slug)]);
+    // Title metadata only supplies the AniList id; the episode list must not depend on it.
+    var results = await Promise.all([reanimeFetch(REANIME_BASE + "/api/v1/anime/" + slug + "/episodes?limit=2000"), reanimeDetail(slug).catch(function(){ return null; })]);
     var list = results[0], detail = results[1];
     if (!list || !Array.isArray(list.data)) throw reanimeError("Episode list unavailable.");
-    if (list.hasNextPage || list.has_next_page || (list.pagination && (list.pagination.hasNextPage || list.pagination.has_next_page))) throw reanimeError("Episode list is paginated; adapter update required.");
-    var seen = {};
-    return JSON.stringify(list.data.filter(function(ep){
-        var n = ep.episode_number;
-        if (typeof n !== "number" || !isFinite(n) || n < 0 || seen[n]) return false;
-        if (REANIME_AUDIO === "dub" ? ep.dubbed === false : ep.subbed === false) return false;
+    var episodes = list.data.slice(), offset = 0, pages = 1, signatures = {};
+    function pageSignature(page) { return JSON.stringify(page.data.map(function(ep){ return ep && ep.episode_number; })); }
+    function hasMore(page) {
+        var meta = page.pagination || {}, total = Number(page.total);
+        return page.hasNextPage === true || page.has_next_page === true || meta.hasNextPage === true || meta.has_next_page === true ||
+            (isFinite(total) && total > offset + page.data.length) || Number(page.totalPages) > pages;
+    }
+    while (hasMore(list)) {
+        if (pages >= 20 || !list.data.length) throw reanimeError("Episode pagination did not complete. Try again later.");
+        signatures[pageSignature(list)] = true;
+        offset += list.data.length;
+        list = await reanimeFetch(REANIME_BASE + "/api/v1/anime/" + slug + "/episodes?limit=2000&offset=" + offset);
+        if (!list || !Array.isArray(list.data)) throw reanimeError("Episode page unavailable.");
+        // A server that ignores offset would repeat a page forever; refuse an incomplete list instead.
+        if (list.data.length && signatures[pageSignature(list)]) throw reanimeError("Episode server repeated a page; refusing an incomplete list.");
+        episodes = episodes.concat(list.data); pages++;
+    }
+    var seen = {}, al = Number(detail && detail.anilist_id || reanimeLink(url).anilist || 0);
+    return JSON.stringify(episodes.filter(function(ep){
+        if (!ep || ep.episode_number === null || ep.episode_number === undefined || ep.episode_number === "" || typeof ep.episode_number === "boolean") return false;
+        var n = Number(ep.episode_number), available = ep[REANIME_AUDIO === "dub" ? "dubbed" : "subbed"];
+        if (!isFinite(n) || n < 0 || seen[n] || ep.playable === false) return false;
+        if (available === false || available === 0 || available === "false") return false;
         seen[n] = true; return true;
-    }).map(function(ep){return {number:ep.episode_number, href:REANIME_BASE+"/watch/"+slug+"?ep="+ep.episode_number+"&al="+Number(detail.anilist_id || 0)};}).sort(function(a,b){return a.number-b.number;}));
+    }).map(function(ep){return {number:Number(ep.episode_number), href:REANIME_BASE+"/watch/"+slug+"?ep="+Number(ep.episode_number)+"&al="+al};}).sort(function(a,b){return a.number-b.number;}));
 }
 // The public player bundles a tiny WebAssembly payload whose data segment contains
 // two halves of its session playlist key. Read the data, without evaluating remote
@@ -6765,10 +6793,61 @@ function reanimeSubtitles(html) {
     function rank(t) {var s=0;if(/english|\benm\b/i.test(t.title))s+=100;if(/forced|signs|songs/i.test(t.title))s-=60;if(/dubtitle|\bAI\b/i.test(t.title))s-=80;if(/MTBB/i.test(t.title))s+=5;return s;}
     tracks.sort(function(a,b){return rank(b)-rank(a);});return tracks;
 }
+// JavaScriptCore in Shirox has no URL class, so playlist references are resolved here.
+function reanimeResolve(ref, base) {
+    ref = String(ref).trim();
+    if (/^https?:\/\//i.test(ref)) return ref;
+    var origin = String(base).match(/^https?:\/\/[^\/?#]+/i);
+    if (!origin) return null;
+    origin = origin[0];
+    if (ref.indexOf("//") === 0) return origin.split(":")[0] + ":" + ref;
+    var split = ref.match(/^([^?#]*)(.*)$/), path = split[1], rest = split[2];
+    if (path.charAt(0) !== "/") {
+        var dir = String(base).replace(/[?#].*$/, "").slice(origin.length);
+        path = dir.slice(0, dir.lastIndexOf("/") + 1) + path;
+    }
+    var out = [];
+    path.split("/").forEach(function(part, index) {
+        if (part === "..") { if (out.length > 1) out.pop(); }
+        else if (part !== "." && (part !== "" || index === 0)) out.push(part);
+    });
+    if (/\/$/.test(path)) out.push("");
+    return origin + out.join("/") + rest;
+}
+function reanimeFirstURI(playlist, base) {
+    var lines = String(playlist).split(/\r?\n/);
+    for (var i = 0; i < lines.length; i++) {
+        var line = lines[i].trim();
+        if (line && line.charAt(0) !== "#") return reanimeResolve(line, base);
+    }
+    return null;
+}
+// A server's CDN can hand out playlists while refusing the video (HD-1 for some titles answers
+// every segment with a Cloudflare block page). Follow the first variant to its first segment.
+async function reanimeSegmentReachable(master, masterUrl, key, headers) {
+    try {
+        var url = masterUrl, text = master;
+        if (/#EXT-X-STREAM-INF/.test(text)) {
+            url = reanimeFirstURI(text, url);
+            if (!url) return false;
+            var variant = await fetchv2(url, { headers: headers });
+            if (variant.status && variant.status !== 200 && variant.status !== 206) return false;
+            text = reanimeUnscramble(String(await variant.text()), key);
+            if (!text) return false;
+        }
+        var map = text.match(/#EXT-X-MAP:[^\n]*URI="([^"]+)"/), segment = map ? reanimeResolve(map[1], url) : reanimeFirstURI(text, url);
+        if (!segment) return false;
+        var probe = {}; for (var h in headers) probe[h] = headers[h]; probe.Range = "bytes=0-1023";
+        var media = await fetchv2(segment, { headers: probe });
+        if (media.status && media.status !== 200 && media.status !== 206) return false;
+        return !/^\s*</.test(String(await media.text()).slice(0, 64));
+    } catch (_) { return false; }
+}
 async function extractStreamUrl(url) {
     reanimeLog("Stream lookup started.");
     var link=reanimeLink(url);if(!link.episode)throw reanimeError("Missing episode number.");
-    var detail=await reanimeDetail(link.slug),al=link.anilist || detail.anilist_id;
+    var al=link.anilist && Number(link.anilist)>0 ? link.anilist : null;
+    if(!al){try{al=(await reanimeDetail(link.slug)).anilist_id;}catch(_){/* The slug endpoint below works without it. */}}
     var choices=[];
     if(al) {try {var flix=await reanimeFetch(REANIME_BASE+"/api/flix/"+al+"/"+link.episode);choices=flix.servers||[];}catch(_){}}
     if(!choices.length) {try {var legacy=await reanimeFetch(REANIME_BASE+"/api/watch/"+link.slug+"/"+link.episode);choices=legacy.servers||[];}catch(_){}}
@@ -6778,6 +6857,7 @@ async function extractStreamUrl(url) {
     choices.sort(function(a,b){return rank(a)-rank(b);});
     var failure="No compatible episode server available.";
     for(var index=0;index<Math.min(choices.length,3);index++) {
+        var refused=null;
         try {
             var server=choices[index],embed=server.dataLink+(server.dataLink.indexOf('?')<0?'?':'&')+'autoPlay=true';
             reanimeLog("Loading " + server.serverName + " player.");
@@ -6792,16 +6872,17 @@ async function extractStreamUrl(url) {
             for(var c=0;c<Math.min(candidates.length,2);c++) {
                 var response=await fetchv2(candidates[c],{headers:{Referer:embed}});
                 if(response.status && response.status!==200 && response.status!==206)continue;
-                var text=await response.text(),plain=reanimeUnscramble(text,key);
+                var text=String(await response.text()),plain=reanimeUnscramble(text,key);
                 if(!plain){reanimeLog("Playlist validation failed.");continue;}
+                if(!(await reanimeSegmentReachable(plain,candidates[c],key,{Referer:embed}))){refused="The "+server.serverName+" video host refused playback.";reanimeLog(refused);continue;}
                 var tracks=reanimeSubtitles(captured.html),english=tracks.filter(function(t){return /english|\benm\b/i.test(t.title)&&!/forced|signs|songs|dubtitle/i.test(t.title);})[0];
                 var result={streams:[{title:"Re:ANIME · "+server.serverName,streamUrl:candidates[c],headers:{Referer:embed},playlistKey:/^\s*#EXTM3U/.test(text)?null:key,details:REANIME_AUDIO==='dub'?'Select English in the player audio menu if needed.':null}],allSubtitles:tracks};
                 if(REANIME_AUDIO==='sub'&&english){result.subtitle=english.url;result.subtitleHeaders=english.headers;}
                 reanimeLog("Validated playlist; subtitle tracks: " + tracks.length);
                 return JSON.stringify(result);
             }
-            throw reanimeError("Unsupported playlist format.");
-        }catch(error){failure=String(error.message||error).replace(/https?:\/\/\S+/g,'[link]').slice(0,180);reanimeLog(failure);}
+            throw reanimeError(refused||"Unsupported playlist format.");
+        }catch(error){failure=String(error.message||error).replace(/^Re:ANIME: /,'').replace(/https?:\/\/\S+/g,'[link]').slice(0,180);reanimeLog(failure);}
     }
     throw reanimeError(failure);
 }
