@@ -7086,50 +7086,55 @@ async function searchResults(keyword) {
     var extraQueries = [];
 
     // Step 1: AniList fuzzy search — handles typos, missing punctuation, partial titles.
-    // Covers ALL anime including adult/NSFW. Gives us corrected canonical titles.
-    try {
-        var alBody = JSON.stringify({
-            query: "query($q:String){Page(page:1,perPage:15){media(search:$q,type:ANIME){id title{romaji english}coverImage{large}isAdult}}}",
-            variables: { q: query }
-        });
-        var alResp = await fetchv2("https://graphql.anilist.co", {
-            method: "POST",
-            headers: { "Content-Type": "application/json", "Accept": "application/json" },
-            body: alBody
-        });
-        var alData = JSON.parse(await alResp.text());
-        var alMedia = alData.data && alData.data.Page && alData.data.Page.media;
-        if (Array.isArray(alMedia)) {
-            var seenExtra = {};
-            seenExtra[plain(query)] = true;
-            function stripSeason(t) {
-                return t.replace(/\s*(season|part|cour)\s*\d+/gi, "")
-                        .replace(/\s+\d+(st|nd|rd|th)\s+season/gi, "")
-                        .replace(/\s+[IVXLC]+$/i, "")
-                        .replace(/\s+\d+$/,"")
-                        .replace(/\s+/g, " ").trim();
-            }
-            for (var ai = 0; ai < alMedia.length && extraQueries.length < 8; ai++) {
-                var eng = alMedia[ai].title && alMedia[ai].title.english;
-                var rom = alMedia[ai].title && alMedia[ai].title.romaji;
-                var titles = [eng, rom];
-                for (var ti = 0; ti < titles.length; ti++) {
-                    if (!titles[ti]) continue;
-                    var full = titles[ti];
-                    var base = stripSeason(full);
-                    var candidates = [full];
-                    if (base && plain(base) !== plain(full)) candidates.push(base);
-                    for (var ci = 0; ci < candidates.length; ci++) {
-                        if (extraQueries.length >= 8) break;
-                        var ck = plain(candidates[ci]);
-                        if (!ck || seenExtra[ck]) continue;
-                        seenExtra[ck] = true;
-                        extraQueries.push(candidates[ci]);
+    // Tries multiple query forms: original, without leading articles, longest word only.
+    function stripSeason(t) {
+        return t.replace(/\s*(season|part|cour)\s*\d+/gi, "")
+                .replace(/\s+\d+(st|nd|rd|th)\s+season/gi, "")
+                .replace(/\s+[IVXLC]+$/i, "")
+                .replace(/\s+\d+$/,"")
+                .replace(/\s+/g, " ").trim();
+    }
+    var alVariants = [query];
+    var noArticle = query.replace(/^(a|an|the)\s+/i, "").trim();
+    if (noArticle && plain(noArticle) !== plain(query)) alVariants.push(noArticle);
+    var seenExtra = {};
+    seenExtra[plain(query)] = true;
+    for (var vi = 0; vi < alVariants.length; vi++) {
+        try {
+            var alBody = JSON.stringify({
+                query: "query($q:String){Page(page:1,perPage:10){media(search:$q,type:ANIME){id title{romaji english}coverImage{large}isAdult}}}",
+                variables: { q: alVariants[vi] }
+            });
+            var alResp = await fetchv2("https://graphql.anilist.co", {
+                method: "POST",
+                headers: { "Content-Type": "application/json", "Accept": "application/json" },
+                body: alBody
+            });
+            var alData = JSON.parse(await alResp.text());
+            var alMedia = alData.data && alData.data.Page && alData.data.Page.media;
+            if (Array.isArray(alMedia)) {
+                for (var ai = 0; ai < alMedia.length && extraQueries.length < 8; ai++) {
+                    var eng = alMedia[ai].title && alMedia[ai].title.english;
+                    var rom = alMedia[ai].title && alMedia[ai].title.romaji;
+                    var titles = [eng, rom];
+                    for (var ti = 0; ti < titles.length; ti++) {
+                        if (!titles[ti]) continue;
+                        var full = titles[ti];
+                        var base = stripSeason(full);
+                        var candidates = [full];
+                        if (base && plain(base) !== plain(full)) candidates.push(base);
+                        for (var ci = 0; ci < candidates.length; ci++) {
+                            if (extraQueries.length >= 8) break;
+                            var ck = plain(candidates[ci]);
+                            if (!ck || seenExtra[ck]) continue;
+                            seenExtra[ck] = true;
+                            extraQueries.push(candidates[ci]);
+                        }
                     }
                 }
             }
-        }
-    } catch (_) {}
+        } catch (_) {}
+    }
 
     // Step 2: Search Aniyan with original query + AniList-corrected titles.
     var aniyanQueries = [query].concat(extraQueries);
