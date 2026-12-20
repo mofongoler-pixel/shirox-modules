@@ -6973,8 +6973,91 @@ async function anidapSubtitles(tracks, headers) {
         return { title: t.title, url: t.url, headers: anidapHeaders(found[t.host]) };
     });
 }
+// === Aniyan internals ===
+var ANIYAN_BASE = "https://aniyan.to";
+var ANIYAN_MEGAPLAY = "https://megaplay.buzz";
+
+async function aniyanFetch(url) {
+    var options = { headers: { "Accept": "application/json" } };
+    var response;
+    for (var attempt = 0; attempt < 2; attempt++) {
+        try { response = await fetchv2(url, options); }
+        catch (error) { if (attempt === 0) continue; throw new Error("Aniyan network request failed."); }
+        if (attempt === 0 && [502, 503, 504].indexOf(Number(response.status)) >= 0) continue;
+        break;
+    }
+    if (response.status && (response.status < 200 || response.status >= 300)) {
+        throw new Error("Aniyan returned HTTP " + response.status);
+    }
+    var data;
+    try { data = JSON.parse(await response.text()); }
+    catch (_) { throw new Error("Aniyan returned invalid data."); }
+    return data;
+}
+
+function aniyanDecryptEnc(enc) {
+    var b64 = String(enc).replace(/-/g, "+").replace(/_/g, "/");
+    var pad = b64.length % 4;
+    if (pad) b64 += "====".slice(pad);
+    var ciphertext = CryptoJS.enc.Base64.parse(b64);
+    var keyStr = "i?LMTAx0Q6,:}50U";
+    var ivStr = "W0;27ToaUpl_P%'c";
+    var keyWords = CryptoJS.enc.Utf8.parse(keyStr).words.slice(0);
+    while (keyWords.length < 8) keyWords.push(0);
+    var key = CryptoJS.lib.WordArray.create(keyWords, 32);
+    var iv = CryptoJS.enc.Utf8.parse(ivStr);
+    var params = CryptoJS.lib.CipherParams.create({ ciphertext: ciphertext });
+    var decrypted = CryptoJS.AES.decrypt(params, key, { iv: iv, mode: CryptoJS.mode.CBC, padding: CryptoJS.pad.Pkcs7 });
+    return JSON.parse(decrypted.toString(CryptoJS.enc.Utf8));
+}
+
+async function aniyanGetDataId(embedUrl) {
+    var response = await fetchv2(embedUrl, { headers: { "Referer": ANIYAN_BASE + "/" } });
+    if (response.status && response.status !== 200) return null;
+    var html = String(await response.text());
+    var match = html.match(/data-id="(\d+)"/);
+    return match ? match[1] : null;
+}
+
+async function aniyanStreamFromServer(serverLink, audio) {
+    var dataId = await aniyanGetDataId(serverLink);
+    if (!dataId) return null;
+    var sourcesUrl = ANIYAN_MEGAPLAY + "/stream/getSources?id=" + encodeURIComponent(dataId);
+    var resp = await fetchv2(sourcesUrl, {
+        headers: { "Referer": serverLink, "Accept": "application/json", "X-Requested-With": "XMLHttpRequest" }
+    });
+    if (resp.status && resp.status !== 200) return null;
+    var data;
+    try { data = JSON.parse(await resp.text()); } catch (_) { return null; }
+    var streamUrl = null;
+    if (data.enc && typeof data.enc === "string") {
+        try {
+            var decrypted = aniyanDecryptEnc(data.enc);
+            streamUrl = decrypted.file || decrypted.url || null;
+        } catch (_) {}
+    }
+    if (!streamUrl && data.sources && Array.isArray(data.sources)) {
+        for (var i = 0; i < data.sources.length; i++) {
+            if (data.sources[i] && data.sources[i].file) { streamUrl = data.sources[i].file; break; }
+        }
+    }
+    if (!streamUrl || !/^https:\/\//.test(streamUrl)) return null;
+    var headers = { "Referer": ANIYAN_MEGAPLAY + "/" };
+    if (/\.m3u8(?:[?#]|$)/i.test(streamUrl) && !(await anidapPlayable(streamUrl, headers))) return null;
+    var subtitles = [];
+    var tracks = Array.isArray(data.tracks) ? data.tracks : [];
+    tracks.forEach(function(t) {
+        if (!t || typeof t !== "object") return;
+        var link = String(t.file || t.url || "").trim();
+        var label = String(t.label || t.lang || "").trim();
+        if (!link || !label || t.kind === "thumbnails" || /thumbnails/i.test(label)) return;
+        subtitles.push({ title: label, url: link, headers: { "Referer": ANIYAN_MEGAPLAY + "/" } });
+    });
+    return { streamUrl: streamUrl, headers: headers, subtitles: subtitles, audio: audio };
+}
+
 // === Universal orchestrator ===
-// Searches via Anidap (AniList catalogue), streams from Anidap + Re:ANIME (sub + dub).
+// Searches via Anidap (AniList catalogue), streams from Anidap + Re:ANIME + Aniyan (sub + dub).
 
 async function searchResults(keyword) {
     var filter = { isAdult: false };
@@ -7134,11 +7217,60 @@ async function extractStreamUrl(url) {
         } catch (e) { errors.push("Re:ANIME " + audio + ": " + String(e.message || e).slice(0, 80)); }
     }
 
-    // Try all sources: Anidap SUB first, then DUB, then Re:ANIME SUB, then DUB
+    async function tryAniyan(audio) {
+        try {
+            var suggest = await aniyanFetch(ANIYAN_BASE + "/data/suggest?q=" + encodeURIComponent(id));
+            var animeList = suggest.anime || [];
+            var aniyanAnime = null;
+            for (var ai = 0; ai < animeList.length; ai++) {
+                if (String(animeList[ai].ani_id) === String(id) || String(animeList[ai].mal_id) === String(id)) {
+                    aniyanAnime = animeList[ai]; break;
+                }
+            }
+            if (!aniyanAnime) return;
+            var animeData = await aniyanFetch(ANIYAN_BASE + "/data/anime?slug=" + encodeURIComponent(aniyanAnime.slug));
+            var mainAnime = (animeData.anime || []).filter(function(a) { return a.slug === aniyanAnime.slug; })[0];
+            if (!mainAnime || !Array.isArray(mainAnime.chapters)) return;
+            var chapter = null;
+            for (var ci = 0; ci < mainAnime.chapters.length; ci++) {
+                if (String(mainAnime.chapters[ci].chapter_number) === String(ep)) { chapter = mainAnime.chapters[ci]; break; }
+            }
+            if (!chapter || !chapter.id) return;
+            if (audio === "sub" && !chapter.is_sub) return;
+            if (audio === "dub" && !chapter.is_dub) return;
+            var serversData = await aniyanFetch(ANIYAN_BASE + "/data/servers?chapter=" + encodeURIComponent(chapter.id));
+            var serverList = (serversData.servers || {})[audio] || [];
+            for (var si = 0; si < Math.min(serverList.length, 2); si++) {
+                var srv = serverList[si];
+                if (!srv || !srv.link || !/^https:\/\/megaplay\.buzz\//.test(srv.link)) continue;
+                try {
+                    var result = await aniyanStreamFromServer(srv.link, audio);
+                    if (!result) continue;
+                    allStreams.push({
+                        title: "Aniyan · " + (srv.name || "Server") + " · " + audio.toUpperCase(),
+                        streamUrl: result.streamUrl,
+                        headers: result.headers
+                    });
+                    result.subtitles.forEach(function(t) {
+                        if (!allSubtitles.some(function(x) { return x.url === t.url; })) allSubtitles.push(t);
+                    });
+                    if (!bestSubtitle) {
+                        var eng = result.subtitles.filter(function(t) { return /english/i.test(t.title); })[0];
+                        if (eng) { bestSubtitle = eng.url; bestSubtitleHeaders = eng.headers; }
+                    }
+                    return;
+                } catch (e) { errors.push("Aniyan " + audio + " " + (srv.name || "") + ": " + String(e.message || e).slice(0, 80)); }
+            }
+        } catch (e) { errors.push("Aniyan " + audio + ": " + String(e.message || e).slice(0, 80)); }
+    }
+
+    // Try all sources: Anidap SUB first, then DUB, then Re:ANIME, then Aniyan
     await tryAnidap("sub");
     if (!allStreams.length) await tryAnidap("dub");
     if (!allStreams.length) await tryReanime("sub");
     if (!allStreams.length) await tryReanime("dub");
+    if (!allStreams.length) await tryAniyan("sub");
+    if (!allStreams.length) await tryAniyan("dub");
 
     if (!allStreams.length) {
         throw new Error("No playable stream found. Tried: " + (errors.length ? errors.join("; ").slice(0, 300) : "all sources unavailable."));
