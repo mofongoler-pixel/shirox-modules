@@ -7101,7 +7101,9 @@ async function searchResults(keyword) {
                     results.push({ title: cleanTitle, image: "", href: ANIYAN_BASE + "/anime/" + item.slug, _score: relevance(item.title) });
                 });
             }
-            results.push({ title: "[DEBUG] Aniyan OK: " + (Array.isArray(aniyanItems) ? aniyanItems.length : 0) + " results", image: "", href: ANIYAN_BASE + "/", _score: -10 });
+            if (aniyanItems.length > 0 && aniyanItems[0].slug) {
+                results.push({ title: "[TEST] " + (aniyanItems[0].title || "?").substring(0, 40), image: "", href: ANIDAP_SITE + "/anime/test-" + aniyanItems[0].slug.substring(0, 20), _score: 999 });
+            }
         } catch (aniyanErr) {
             results.push({ title: "[DEBUG Aniyan ERR] " + String(aniyanErr && aniyanErr.message ? aniyanErr.message : aniyanErr), image: "", href: ANIYAN_BASE + "/", _score: -10 });
         }
