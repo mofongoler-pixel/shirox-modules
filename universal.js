@@ -7099,13 +7099,14 @@ async function searchResults(keyword) {
                     results.push({ title: item.title, image: item.poster || "", href: ANIYAN_BASE + "/anime/" + item.slug, _score: relevance(item.title) });
                 });
             }
+            results.push({ title: "[DEBUG] Aniyan OK: " + (Array.isArray(aniyanItems) ? aniyanItems.length : 0) + " results", image: "", href: ANIYAN_BASE + "/", _score: -10 });
         } catch (aniyanErr) {
-            results.push({ title: "[Aniyan] " + String(aniyanErr && aniyanErr.message ? aniyanErr.message : aniyanErr), image: "", href: ANIYAN_BASE + "/", _score: -1 });
+            results.push({ title: "[DEBUG Aniyan ERR] " + String(aniyanErr && aniyanErr.message ? aniyanErr.message : aniyanErr), image: "", href: ANIYAN_BASE + "/", _score: -10 });
         }
     }
 
     try {
-        var filter = { isAdult: false };
+        var filter = {};
         if (query) filter.query = query;
         var data = await anidapJSON("https://graphql.anidap.lol/graphql", {
             query: "query CatalogAnime($filter: AnimeCatalogFilterInput, $limit: Int) { catalogAnime(filter: $filter, limit: $limit) { items { id titleRomaji titleEnglish coverImage } } }",
