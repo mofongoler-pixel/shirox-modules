@@ -7098,7 +7098,7 @@ async function searchResults(keyword) {
                     if (seenTitles[key]) return;
                     seenTitles[key] = true;
                     if (item.alternative) seenTitles[plain(item.alternative)] = true;
-                    results.push({ title: cleanTitle, image: item.poster || "", href: ANIYAN_BASE + "/anime/" + item.slug, _score: relevance(item.title) });
+                    results.push({ title: cleanTitle, image: "", href: ANIYAN_BASE + "/anime/" + item.slug, _score: relevance(item.title) });
                 });
             }
             results.push({ title: "[DEBUG] Aniyan OK: " + (Array.isArray(aniyanItems) ? aniyanItems.length : 0) + " results", image: "", href: ANIYAN_BASE + "/", _score: -10 });
