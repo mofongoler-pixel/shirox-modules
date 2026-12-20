@@ -7067,6 +7067,7 @@ function aniyanSlug(url) {
 
 async function searchResults(keyword) {
     var query = String(keyword || "").trim();
+    if (!query) throw new Error("Enter a search term.");
     function plain(value) { return String(value || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim(); }
     function relevance(title) {
         var t = plain(title);
@@ -7082,44 +7083,98 @@ async function searchResults(keyword) {
     }
     var results = [];
     var seenTitles = {};
+    var extraQueries = [];
 
-    if (query) {
+    // Step 1: AniList fuzzy search — handles typos, missing punctuation, partial titles.
+    // Covers ALL anime including adult/NSFW. Gives us corrected canonical titles.
+    try {
+        var alBody = JSON.stringify({
+            query: "query($q:String){Page(page:1,perPage:15){media(search:$q,type:ANIME){id title{romaji english}coverImage{large}isAdult}}}",
+            variables: { q: query }
+        });
+        var alResp = await fetchv2("https://graphql.anilist.co", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "Accept": "application/json" },
+            body: alBody
+        });
+        var alData = JSON.parse(await alResp.text());
+        var alMedia = alData.data && alData.data.Page && alData.data.Page.media;
+        if (Array.isArray(alMedia)) {
+            var seenExtra = {};
+            seenExtra[plain(query)] = true;
+            function stripSeason(t) {
+                return t.replace(/\s*(season|part|cour)\s*\d+/gi, "")
+                        .replace(/\s+\d+(st|nd|rd|th)\s+season/gi, "")
+                        .replace(/\s+[IVXLC]+$/i, "")
+                        .replace(/\s+\d+$/,"")
+                        .replace(/\s+/g, " ").trim();
+            }
+            for (var ai = 0; ai < alMedia.length && extraQueries.length < 8; ai++) {
+                var eng = alMedia[ai].title && alMedia[ai].title.english;
+                var rom = alMedia[ai].title && alMedia[ai].title.romaji;
+                var titles = [eng, rom];
+                for (var ti = 0; ti < titles.length; ti++) {
+                    if (!titles[ti]) continue;
+                    var full = titles[ti];
+                    var base = stripSeason(full);
+                    var candidates = [full];
+                    if (base && plain(base) !== plain(full)) candidates.push(base);
+                    for (var ci = 0; ci < candidates.length; ci++) {
+                        if (extraQueries.length >= 8) break;
+                        var ck = plain(candidates[ci]);
+                        if (!ck || seenExtra[ck]) continue;
+                        seenExtra[ck] = true;
+                        extraQueries.push(candidates[ci]);
+                    }
+                }
+            }
+        }
+    } catch (_) {}
+
+    // Step 2: Search Aniyan with original query + AniList-corrected titles.
+    var aniyanQueries = [query].concat(extraQueries);
+    var aniyanSeen = {};
+    aniyanSeen[plain(query)] = true;
+    for (var qi = 0; qi < aniyanQueries.length; qi++) {
         try {
-            var aniyanResp = await fetchv2(ANIYAN_BASE + "/data/suggest?q=" + encodeURIComponent(query), { headers: { "Accept": "application/json", "Referer": ANIYAN_BASE + "/" } });
+            var aniyanResp = await fetchv2(ANIYAN_BASE + "/data/suggest?q=" + encodeURIComponent(aniyanQueries[qi]), { headers: { "Accept": "application/json", "Referer": ANIYAN_BASE + "/" } });
             var aniyanText = await aniyanResp.text();
             var aniyanData = JSON.parse(aniyanText);
             var aniyanItems = aniyanData.anime || aniyanData.results || [];
             if (Array.isArray(aniyanItems)) {
-                aniyanItems.forEach(function(item) {
-                    if (!item || !item.slug || !item.title) return;
+                for (var ii = 0; ii < aniyanItems.length; ii++) {
+                    var item = aniyanItems[ii];
+                    if (!item || !item.slug || !item.title) continue;
                     var key = plain(item.title);
-                    if (seenTitles[key]) return;
+                    if (seenTitles[key]) continue;
                     seenTitles[key] = true;
                     if (item.alternative) seenTitles[plain(item.alternative)] = true;
-                    results.push({ title: item.title, image: item.poster || "", href: ANIYAN_BASE + "/anime/" + item.slug, _score: relevance(item.title) });
-                });
+                    results.push({ title: item.title, image: item.poster || "", href: ANIYAN_BASE + "/anime/" + item.slug, _score: relevance(item.title) + (qi === 0 ? 5 : 0) });
+                }
             }
         } catch (_) {}
     }
 
+    // Step 3: Search Anidap with original query.
     try {
         var filter = {};
-        if (query) filter.query = query;
+        filter.query = query;
         var data = await anidapJSON("https://graphql.anidap.lol/graphql", {
             query: "query CatalogAnime($filter: AnimeCatalogFilterInput, $limit: Int) { catalogAnime(filter: $filter, limit: $limit) { items { id titleRomaji titleEnglish coverImage } } }",
             variables: { filter: filter, limit: 30 }
         });
         var items = data.data && data.data.catalogAnime && data.data.catalogAnime.items;
         if (Array.isArray(items)) {
-            items.forEach(function(item) {
-                if (!item || !item.id || !(item.titleEnglish || item.titleRomaji)) return;
-                var title = item.titleEnglish || item.titleRomaji;
-                var key = plain(title);
-                if (seenTitles[key]) return;
-                seenTitles[key] = true;
-                var cover = item.coverImage || {};
-                results.push({ title: title, image: cover.extraLarge || cover.large || cover.medium || "", href: ANIDAP_SITE + "/anime/" + encodeURIComponent(item.id), _score: relevance(title) });
-            });
+            for (var di = 0; di < items.length; di++) {
+                var dItem = items[di];
+                if (!dItem || !dItem.id || !(dItem.titleEnglish || dItem.titleRomaji)) continue;
+                var dTitle = dItem.titleEnglish || dItem.titleRomaji;
+                var dKey = plain(dTitle);
+                if (seenTitles[dKey]) continue;
+                seenTitles[dKey] = true;
+                var cover = dItem.coverImage || {};
+                results.push({ title: dTitle, image: cover.extraLarge || cover.large || cover.medium || "", href: ANIDAP_SITE + "/anime/" + encodeURIComponent(dItem.id), _score: relevance(dTitle) });
+            }
         }
     } catch (_) {}
 
