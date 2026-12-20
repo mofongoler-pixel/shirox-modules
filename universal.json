@@ -1,0 +1,11 @@
+{
+  "sourceName": "Universal",
+  "version": "1.0.0",
+  "baseUrl": "https://anidap.lol",
+  "iconUrl": "https://anidap.lol/favicon.ico",
+  "scriptUrl": "https://mofongoler-pixel.github.io/shirox-modules/universal.js",
+  "type": "anime",
+  "asyncJS": true,
+  "language": "English",
+  "softsub": true
+}
