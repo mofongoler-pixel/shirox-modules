@@ -7096,7 +7096,7 @@ async function searchResults(keyword) {
                     if (seenTitles[key]) return;
                     seenTitles[key] = true;
                     if (item.alternative) seenTitles[plain(item.alternative)] = true;
-                    results.push({ title: item.title, image: item.poster || “”, href: ANIYAN_BASE + “/anime/” + item.slug, _score: relevance(item.title) });
+                    results.push({ title: item.title, image: item.poster || "", href: ANIYAN_BASE + "/anime/" + item.slug, _score: relevance(item.title) });
                 });
             }
         } catch (_) {}
