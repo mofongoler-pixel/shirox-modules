@@ -7099,7 +7099,9 @@ async function searchResults(keyword) {
                     results.push({ title: item.title, image: item.poster || "", href: ANIYAN_BASE + "/anime/" + item.slug, _score: relevance(item.title) });
                 });
             }
-        } catch (_) {}
+        } catch (aniyanErr) {
+            results.push({ title: "[Aniyan] " + String(aniyanErr && aniyanErr.message ? aniyanErr.message : aniyanErr), image: "", href: ANIYAN_BASE + "/", _score: -1 });
+        }
     }
 
     try {
