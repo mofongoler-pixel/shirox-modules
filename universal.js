@@ -7092,21 +7092,14 @@ async function searchResults(keyword) {
             if (Array.isArray(aniyanItems)) {
                 aniyanItems.forEach(function(item) {
                     if (!item || !item.slug || !item.title) return;
-                    var cleanTitle = String(item.title).replace(/[‘’]/g, "'").replace(/[“”]/g, '"');
-                    if (cleanTitle.length > 70) cleanTitle = cleanTitle.substring(0, 67) + "...";
                     var key = plain(item.title);
                     if (seenTitles[key]) return;
                     seenTitles[key] = true;
                     if (item.alternative) seenTitles[plain(item.alternative)] = true;
-                    results.push({ title: cleanTitle, image: "", href: ANIYAN_BASE + "/anime/" + item.slug, _score: relevance(item.title) });
+                    results.push({ title: item.title, image: item.poster || “”, href: ANIYAN_BASE + “/anime/” + item.slug, _score: relevance(item.title) });
                 });
             }
-            if (aniyanItems.length > 0 && aniyanItems[0].slug) {
-                results.push({ title: "[TEST] " + (aniyanItems[0].title || "?").substring(0, 40), image: "", href: ANIDAP_SITE + "/anime/test-" + aniyanItems[0].slug.substring(0, 20), _score: 999 });
-            }
-        } catch (aniyanErr) {
-            results.push({ title: "[DEBUG Aniyan ERR] " + String(aniyanErr && aniyanErr.message ? aniyanErr.message : aniyanErr), image: "", href: ANIYAN_BASE + "/", _score: -10 });
-        }
+        } catch (_) {}
     }
 
     try {
