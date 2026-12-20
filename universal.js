@@ -7092,11 +7092,13 @@ async function searchResults(keyword) {
             if (Array.isArray(aniyanItems)) {
                 aniyanItems.forEach(function(item) {
                     if (!item || !item.slug || !item.title) return;
+                    var cleanTitle = String(item.title).replace(/[‘’]/g, "'").replace(/[“”]/g, '"');
+                    if (cleanTitle.length > 70) cleanTitle = cleanTitle.substring(0, 67) + "...";
                     var key = plain(item.title);
                     if (seenTitles[key]) return;
                     seenTitles[key] = true;
                     if (item.alternative) seenTitles[plain(item.alternative)] = true;
-                    results.push({ title: item.title, image: item.poster || "", href: ANIYAN_BASE + "/anime/" + item.slug, _score: relevance(item.title) });
+                    results.push({ title: cleanTitle, image: item.poster || "", href: ANIYAN_BASE + "/anime/" + item.slug, _score: relevance(item.title) });
                 });
             }
             results.push({ title: "[DEBUG] Aniyan OK: " + (Array.isArray(aniyanItems) ? aniyanItems.length : 0) + " results", image: "", href: ANIYAN_BASE + "/", _score: -10 });
