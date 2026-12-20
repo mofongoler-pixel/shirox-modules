@@ -7068,9 +7068,39 @@ function aniyanSlug(url) {
 async function searchResults(keyword) {
     var query = String(keyword || "").trim();
     function plain(value) { return String(value || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim(); }
-    var wanted = plain(query);
+    function relevance(title) {
+        var t = plain(title);
+        var q = plain(query);
+        if (!q) return 0;
+        if (t === q) return 100;
+        if (t.indexOf(q) === 0) return 90;
+        if (t.indexOf(q) >= 0) return 80;
+        var words = q.split(" ");
+        var matched = 0;
+        for (var w = 0; w < words.length; w++) { if (words[w] && t.indexOf(words[w]) >= 0) matched++; }
+        return Math.round((matched / words.length) * 70);
+    }
     var results = [];
     var seenTitles = {};
+
+    if (query) {
+        try {
+            var aniyanResp = await fetchv2(ANIYAN_BASE + "/data/suggest?q=" + encodeURIComponent(query), { headers: { "Accept": "application/json", "Referer": ANIYAN_BASE + "/" } });
+            var aniyanText = await aniyanResp.text();
+            var aniyanData = JSON.parse(aniyanText);
+            var aniyanItems = aniyanData.anime || aniyanData.results || [];
+            if (Array.isArray(aniyanItems)) {
+                aniyanItems.forEach(function(item) {
+                    if (!item || !item.slug || !item.title) return;
+                    var key = plain(item.title);
+                    if (seenTitles[key]) return;
+                    seenTitles[key] = true;
+                    if (item.alternative) seenTitles[plain(item.alternative)] = true;
+                    results.push({ title: item.title, image: item.poster || "", href: ANIYAN_BASE + "/anime/" + item.slug, _score: relevance(item.title) });
+                });
+            }
+        } catch (_) {}
+    }
 
     try {
         var filter = { isAdult: false };
@@ -7081,34 +7111,20 @@ async function searchResults(keyword) {
         });
         var items = data.data && data.data.catalogAnime && data.data.catalogAnime.items;
         if (Array.isArray(items)) {
-            items = items.filter(function(item) { return item && item.id && (item.titleEnglish || item.titleRomaji); });
-            if (wanted) {
-                var exact = items.filter(function(item) { return plain(item.titleEnglish) === wanted || plain(item.titleRomaji) === wanted; });
-                items = exact.concat(items.filter(function(item) { return exact.indexOf(item) < 0; }));
-            }
             items.forEach(function(item) {
+                if (!item || !item.id || !(item.titleEnglish || item.titleRomaji)) return;
                 var title = item.titleEnglish || item.titleRomaji;
+                var key = plain(title);
+                if (seenTitles[key]) return;
+                seenTitles[key] = true;
                 var cover = item.coverImage || {};
-                seenTitles[plain(title)] = true;
-                results.push({ title: title, image: cover.extraLarge || cover.large || cover.medium || "", href: ANIDAP_SITE + "/anime/" + encodeURIComponent(item.id) });
+                results.push({ title: title, image: cover.extraLarge || cover.large || cover.medium || "", href: ANIDAP_SITE + "/anime/" + encodeURIComponent(item.id), _score: relevance(title) });
             });
         }
     } catch (_) {}
 
-    if (query) {
-        try {
-            var aniyanData = await aniyanFetch(ANIYAN_BASE + "/data/suggest?q=" + encodeURIComponent(query));
-            var aniyanItems = aniyanData.anime || [];
-            aniyanItems.forEach(function(item) {
-                if (!item || !item.slug || !item.title) return;
-                var key = plain(item.title);
-                var altKey = plain(item.alternative);
-                if (seenTitles[key] || (altKey && seenTitles[altKey])) return;
-                seenTitles[key] = true;
-                results.push({ title: item.title, image: item.poster || "", href: ANIYAN_BASE + "/anime/" + encodeURIComponent(item.slug) });
-            });
-        } catch (_) {}
-    }
+    results.sort(function(a, b) { return (b._score || 0) - (a._score || 0); });
+    for (var r = 0; r < results.length; r++) { delete results[r]._score; }
 
     if (!results.length) throw new Error("No results found.");
     return JSON.stringify(results);
