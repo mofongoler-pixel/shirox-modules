@@ -7057,31 +7057,76 @@ async function aniyanStreamFromServer(serverLink, audio) {
 }
 
 // === Universal orchestrator ===
-// Searches via Anidap (AniList catalogue), streams from Anidap + Re:ANIME + Aniyan (sub + dub).
+// Searches Anidap + Aniyan, streams from Anidap + Re:ANIME + Aniyan (sub + dub).
+
+function isAniyanUrl(url) { return /^https:\/\/aniyan\.to\//.test(String(url)); }
+function aniyanSlug(url) {
+    var match = String(url).match(/^https:\/\/aniyan\.to\/(?:anime|watch)\/([A-Za-z0-9_-]+)(?:[?#]|$)/);
+    return match ? match[1] : null;
+}
 
 async function searchResults(keyword) {
-    var filter = { isAdult: false };
-    if (String(keyword || "").trim()) filter.query = String(keyword).trim();
-    var data = await anidapJSON("https://graphql.anidap.lol/graphql", {
-        query: "query CatalogAnime($filter: AnimeCatalogFilterInput, $limit: Int) { catalogAnime(filter: $filter, limit: $limit) { items { id titleRomaji titleEnglish coverImage } } }",
-        variables: { filter: filter, limit: 30 }
-    });
-    var items = data.data && data.data.catalogAnime && data.data.catalogAnime.items;
-    if (!Array.isArray(items)) throw new Error("Catalogue unavailable.");
+    var query = String(keyword || "").trim();
     function plain(value) { return String(value || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim(); }
-    var wanted = plain(filter.query);
-    items = items.filter(function(item) { return item && item.id && (item.titleEnglish || item.titleRomaji); });
-    if (wanted) {
-        var exact = items.filter(function(item) { return plain(item.titleEnglish) === wanted || plain(item.titleRomaji) === wanted; });
-        items = exact.concat(items.filter(function(item) { return exact.indexOf(item) < 0; }));
+    var wanted = plain(query);
+    var results = [];
+    var seenTitles = {};
+
+    try {
+        var filter = { isAdult: false };
+        if (query) filter.query = query;
+        var data = await anidapJSON("https://graphql.anidap.lol/graphql", {
+            query: "query CatalogAnime($filter: AnimeCatalogFilterInput, $limit: Int) { catalogAnime(filter: $filter, limit: $limit) { items { id titleRomaji titleEnglish coverImage } } }",
+            variables: { filter: filter, limit: 30 }
+        });
+        var items = data.data && data.data.catalogAnime && data.data.catalogAnime.items;
+        if (Array.isArray(items)) {
+            items = items.filter(function(item) { return item && item.id && (item.titleEnglish || item.titleRomaji); });
+            if (wanted) {
+                var exact = items.filter(function(item) { return plain(item.titleEnglish) === wanted || plain(item.titleRomaji) === wanted; });
+                items = exact.concat(items.filter(function(item) { return exact.indexOf(item) < 0; }));
+            }
+            items.forEach(function(item) {
+                var title = item.titleEnglish || item.titleRomaji;
+                var cover = item.coverImage || {};
+                seenTitles[plain(title)] = true;
+                results.push({ title: title, image: cover.extraLarge || cover.large || cover.medium || "", href: ANIDAP_SITE + "/anime/" + encodeURIComponent(item.id) });
+            });
+        }
+    } catch (_) {}
+
+    if (query) {
+        try {
+            var aniyanData = await aniyanFetch(ANIYAN_BASE + "/data/suggest?q=" + encodeURIComponent(query));
+            var aniyanItems = aniyanData.anime || [];
+            aniyanItems.forEach(function(item) {
+                if (!item || !item.slug || !item.title) return;
+                var key = plain(item.title);
+                var altKey = plain(item.alternative);
+                if (seenTitles[key] || (altKey && seenTitles[altKey])) return;
+                seenTitles[key] = true;
+                results.push({ title: item.title, image: item.poster || "", href: ANIYAN_BASE + "/anime/" + encodeURIComponent(item.slug) });
+            });
+        } catch (_) {}
     }
-    return JSON.stringify(items.map(function(item) {
-        var cover = item.coverImage || {};
-        return { title: item.titleEnglish || item.titleRomaji, image: cover.extraLarge || cover.large || cover.medium || "", href: ANIDAP_SITE + "/anime/" + encodeURIComponent(item.id) };
-    }));
+
+    if (!results.length) throw new Error("No results found.");
+    return JSON.stringify(results);
 }
 
 async function extractDetails(url) {
+    if (isAniyanUrl(url)) {
+        var slug = aniyanSlug(url);
+        if (!slug) throw new Error("Invalid Aniyan title URL.");
+        var animeData = await aniyanFetch(ANIYAN_BASE + "/data/anime?slug=" + encodeURIComponent(slug));
+        var anime = (animeData.anime || []).filter(function(a) { return a.slug === slug; })[0];
+        if (!anime) throw new Error("Title details unavailable on Aniyan.");
+        var description = String(anime.description || anime.short_description || "").replace(/<br\s*\/?\s*>/gi, "\n").replace(/<[^>]+>/g, "");
+        description = description.replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&nbsp;/g, " ");
+        var aliases = [anime.title, anime.alternative, anime.titles].filter(function(v, i, a) { return typeof v === "string" && v.length && a.indexOf(v) === i; });
+        var year = anime.year || (anime.aired ? anime.aired.match(/\d{4}/) : null);
+        return JSON.stringify([{description: description || "N/A", aliases: aliases.join(" / ") || "N/A", airdate: year ? String(Array.isArray(year) ? year[0] : year) : "N/A"}]);
+    }
     var id = anidapID(url);
     var response = await anidapJSON("https://graphql.anidap.lol/graphql", {
         query: "query CatalogAnime($filter: AnimeCatalogFilterInput, $limit: Int) { catalogAnime(filter: $filter, limit: $limit) { items { id description titleEnglish titleRomaji titles seasonYear } } }",
@@ -7090,25 +7135,42 @@ async function extractDetails(url) {
     var items = response.data && response.data.catalogAnime && response.data.catalogAnime.items;
     if (!Array.isArray(items) || !items.length || items[0].id !== id) throw new Error("Title details unavailable.");
     var item = items[0];
-    var aliases = [item.titleEnglish, item.titleRomaji];
-    if (item.titles) { aliases.push(item.titles.ja, item.titles["x-jat"]); }
-    aliases = aliases.filter(function(value, index, all) { return typeof value === "string" && value.length && all.indexOf(value) === index; });
-    var description = String(item.description || "").replace(/<br\s*\/?\s*>/gi, "\n").replace(/<[^>]+>/g, "");
-    description = description.replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&nbsp;/g, " ");
-    return JSON.stringify([{description: description || "N/A", aliases: aliases.join(" / ") || "N/A", airdate: item.seasonYear ? String(item.seasonYear) : "N/A"}]);
+    var aliases2 = [item.titleEnglish, item.titleRomaji];
+    if (item.titles) { aliases2.push(item.titles.ja, item.titles["x-jat"]); }
+    aliases2 = aliases2.filter(function(value, index, all) { return typeof value === "string" && value.length && all.indexOf(value) === index; });
+    var desc2 = String(item.description || "").replace(/<br\s*\/?\s*>/gi, "\n").replace(/<[^>]+>/g, "");
+    desc2 = desc2.replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&nbsp;/g, " ");
+    return JSON.stringify([{description: desc2 || "N/A", aliases: aliases2.join(" / ") || "N/A", airdate: item.seasonYear ? String(item.seasonYear) : "N/A"}]);
 }
 
 async function extractEpisodes(url) {
+    if (isAniyanUrl(url)) {
+        var slug = aniyanSlug(url);
+        if (!slug) throw new Error("Invalid Aniyan title URL.");
+        var animeData = await aniyanFetch(ANIYAN_BASE + "/data/anime?slug=" + encodeURIComponent(slug));
+        var anime = (animeData.anime || []).filter(function(a) { return a.slug === slug; })[0];
+        if (!anime || !Array.isArray(anime.chapters)) throw new Error("Episode list unavailable on Aniyan.");
+        var seen = {};
+        return JSON.stringify(anime.chapters.filter(function(ch) {
+            if (!ch || !ch.chapter_number) return false;
+            var num = Number(ch.chapter_number);
+            if (!isFinite(num) || num < 0 || seen[num]) return false;
+            seen[num] = true;
+            return true;
+        }).map(function(ch) {
+            return { number: Number(ch.chapter_number), href: ANIYAN_BASE + "/watch/" + encodeURIComponent(slug) + "?ep=" + encodeURIComponent(Number(ch.chapter_number)) };
+        }).sort(function(a, b) { return a.number - b.number; }));
+    }
     var id = anidapID(url);
     var result = await anidapJSON(ANIDAP_PLAYER + "/episodes?id=" + encodeURIComponent(id));
     var episodes = Array.isArray(result) ? result : result.data;
     if (!Array.isArray(episodes)) throw new Error("Episode list unavailable.");
-    var seen = {};
+    var seen2 = {};
     return JSON.stringify(episodes.filter(function(ep) {
         if (!ep || ep.number === null || ep.number === undefined || ep.number === "" || typeof ep.number === "boolean") return false;
         var number = Number(ep.number);
-        if (!isFinite(number) || number < 0 || seen[number]) return false;
-        seen[number] = true;
+        if (!isFinite(number) || number < 0 || seen2[number]) return false;
+        seen2[number] = true;
         return true;
     }).map(function(ep) {
         return { number: Number(ep.number), href: ANIDAP_SITE + "/watch/" + encodeURIComponent(id) + "?ep=" + encodeURIComponent(Number(ep.number)) };
@@ -7116,7 +7178,9 @@ async function extractEpisodes(url) {
 }
 
 async function extractStreamUrl(url) {
-    var id = anidapID(url);
+    var isAniyan = isAniyanUrl(url);
+    var id = isAniyan ? null : anidapID(url);
+    var slug = isAniyan ? aniyanSlug(url) : null;
     var match = String(url).match(/[?&]ep=([0-9]+(?:\.[0-9]+)?)(?:&|$)/);
     if (!match) throw new Error("Missing episode number.");
     var ep = match[1];
@@ -7217,19 +7281,10 @@ async function extractStreamUrl(url) {
         } catch (e) { errors.push("Re:ANIME " + audio + ": " + String(e.message || e).slice(0, 80)); }
     }
 
-    async function tryAniyan(audio) {
+    async function tryAniyanDirect(aniyanSlugVal, audio) {
         try {
-            var suggest = await aniyanFetch(ANIYAN_BASE + "/data/suggest?q=" + encodeURIComponent(id));
-            var animeList = suggest.anime || [];
-            var aniyanAnime = null;
-            for (var ai = 0; ai < animeList.length; ai++) {
-                if (String(animeList[ai].ani_id) === String(id) || String(animeList[ai].mal_id) === String(id)) {
-                    aniyanAnime = animeList[ai]; break;
-                }
-            }
-            if (!aniyanAnime) return;
-            var animeData = await aniyanFetch(ANIYAN_BASE + "/data/anime?slug=" + encodeURIComponent(aniyanAnime.slug));
-            var mainAnime = (animeData.anime || []).filter(function(a) { return a.slug === aniyanAnime.slug; })[0];
+            var animeData = await aniyanFetch(ANIYAN_BASE + "/data/anime?slug=" + encodeURIComponent(aniyanSlugVal));
+            var mainAnime = (animeData.anime || []).filter(function(a) { return a.slug === aniyanSlugVal; })[0];
             if (!mainAnime || !Array.isArray(mainAnime.chapters)) return;
             var chapter = null;
             for (var ci = 0; ci < mainAnime.chapters.length; ci++) {
@@ -7264,13 +7319,34 @@ async function extractStreamUrl(url) {
         } catch (e) { errors.push("Aniyan " + audio + ": " + String(e.message || e).slice(0, 80)); }
     }
 
-    // Try all sources: Anidap SUB first, then DUB, then Re:ANIME, then Aniyan
-    await tryAnidap("sub");
-    if (!allStreams.length) await tryAnidap("dub");
-    if (!allStreams.length) await tryReanime("sub");
-    if (!allStreams.length) await tryReanime("dub");
-    if (!allStreams.length) await tryAniyan("sub");
-    if (!allStreams.length) await tryAniyan("dub");
+    async function tryAniyanBySearch(audio) {
+        try {
+            var suggest = await aniyanFetch(ANIYAN_BASE + "/data/suggest?q=" + encodeURIComponent(id));
+            var animeList = suggest.anime || [];
+            var aniyanAnime = null;
+            for (var ai = 0; ai < animeList.length; ai++) {
+                if (String(animeList[ai].ani_id) === String(id) || String(animeList[ai].mal_id) === String(id)) {
+                    aniyanAnime = animeList[ai]; break;
+                }
+            }
+            if (!aniyanAnime) return;
+            await tryAniyanDirect(aniyanAnime.slug, audio);
+        } catch (e) { errors.push("Aniyan " + audio + ": " + String(e.message || e).slice(0, 80)); }
+    }
+
+    if (isAniyan) {
+        // Aniyan-sourced title: try Aniyan first, then fall back to others if AniList ID available
+        await tryAniyanDirect(slug, "sub");
+        if (!allStreams.length) await tryAniyanDirect(slug, "dub");
+    } else {
+        // Anidap-sourced title: try Anidap → Re:ANIME → Aniyan
+        await tryAnidap("sub");
+        if (!allStreams.length) await tryAnidap("dub");
+        if (!allStreams.length) await tryReanime("sub");
+        if (!allStreams.length) await tryReanime("dub");
+        if (!allStreams.length) await tryAniyanBySearch("sub");
+        if (!allStreams.length) await tryAniyanBySearch("dub");
+    }
 
     if (!allStreams.length) {
         throw new Error("No playable stream found. Tried: " + (errors.length ? errors.join("; ").slice(0, 300) : "all sources unavailable."));
